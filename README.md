@@ -363,6 +363,38 @@ the median |w|, and there are no ABCD totals. The mass-fit cards use none of the
 (yields, sumw2, smoothed templates, TF_MC inputs, metadata/signal_regions as a TTree) is the same
 as `--skim-dir` on the same events.
 
+### Differentiable optimisation study (branch `purdue-20261119-diffopt`)
+
+A parallel study for the hadronic categories (boosted3, boosted2_resolved, boosted2_unresolved). It
+leaves the chain above unchanged. A network pre-trained on the six MC classes is fine-tuned on the
+expected significance of the same mass-fit likelihood as the datacards (QCD from the fail region times
+a transfer factor, the lnN nuisances, MC statistics). The signal regions are soft during training and
+hard at the end, and a spurious-signal term penalises QCD sculpting under the signal. The program is
+`src/vvv_diffopt/`. The network and the likelihood need JAX (jax, equinox, optax), which run in a
+separate environment; the production runs in this repository's environment.
+
+Status: `stats.py` (likelihood, fits, Asimov significance, spurious signal) is checked on synthetic
+templates (`tests_diffopt/test_stats.py`). `data.py`, `model.py`, `objective.py` and `train.py` are
+written but not yet run. The command line, the evaluation and the Combine inputs are still to come.
+
+Study inputs (`vvv_diffopt.production`, `configs/diffopt/production.json`): fit-region skims of the
+three categories with the unchanged `AnalysisProcessor` and the training config's thresholds as the
+skim cut (as `vvv run --skim-cut`). QCD HT < 400 GeV is excluded and QCD gets the nominal only; the
+other classes get the eight jet variations and the theory-weight columns. `plan` splits each sample
+into tasks of about `events_per_task` events. `run-task` writes the per-chunk skims of one task to
+node-local disk and merges them into `<out>/<sample>/<category>/<configuration>/files_<start>_<stop>.parquet`.
+It checks the rows against the chunk files and the cutflow, writes the task record
+`<out>/<sample>/_tasks/files_<start>_<stop>.json` (files, cutflow, rows, commit and input hashes) and
+removes its own node-local files. `status` lists the tasks without a record.
+
+```bash
+PYTHONPATH=src pixi run --frozen python -m vvv_diffopt.production plan configs/diffopt/production.json --tasks tasks.json
+PYTHONPATH=src pixi run --frozen python -m vvv_diffopt.production run-task configs/diffopt/production.json \
+    --tasks tasks.json --index 0 --tmp-dir /tmp/$USER/task0 --output-dir <out> --workers 8
+PYTHONPATH=src pixi run --frozen python -m vvv_diffopt.production status configs/diffopt/production.json \
+    --tasks tasks.json --output-dir <out>
+```
+
 ## Event and jet treatment
 
 The event-by-event comparison with legacy is frozen at 45bb03e (the validation table below); the
@@ -582,4 +614,7 @@ configs/                       training, skim prescale, SR and JMS/JMR fit confi
 scripts/                       production, training, SR/QCD tools, sync_*.py legacy comparisons
 data/, metadata/               samples, file lists, corrections, derived sample metadata
 tests/                         pytest unit tests
+src/vvv_diffopt/               differentiable-optimisation study (JAX likelihood, network, study production)
+configs/diffopt/               study production config
+tests_diffopt/                 study checks (plain scripts, JAX environment)
 ```

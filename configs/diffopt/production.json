@@ -1,0 +1,12 @@
+{
+ "_note": "Study MC production (python -m vvv_diffopt.production): fit-region skims of the hadronic categories with the unchanged AnalysisProcessor. Skim cut = the category thresholds of the training config (all but the msoftdrop_1 window; msoftdrop_1 inside the 20-250 GeV fit range), as vvv run --skim-cut. QCD HT < 400 GeV excluded as in the baseline mass fits. QCD: nominal only, no theory columns (the fitted QCD carries no lnN rows). Other classes: nominal + the eight jet variations, theory-weight columns. MC normalised to 255.8 fb^-1 as vvv run.",
+ "training_config": "configs/training/baseline.json",
+ "exclude_samples": ["qcd_ht200to400"],
+ "categories": ["boosted3", "boosted2_resolved", "boosted2_unresolved"],
+ "nominal_only_classes": ["QCD"],
+ "lumi_fb": 255.8,
+ "events_per_task": {"full": 15000000, "nominal": 30000000},
+ "chunksize": 200000,
+ "redirector": "auto",
+ "xrootd_timeout": 300
+}
