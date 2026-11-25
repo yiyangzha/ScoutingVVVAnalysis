@@ -373,9 +373,37 @@ hard at the end, and a spurious-signal term penalises QCD sculpting under the si
 `src/vvv_diffopt/`. The network and the likelihood need JAX (jax, equinox, optax), which run in a
 separate environment; the production runs in this repository's environment.
 
-Status: `stats.py` (likelihood, fits, Asimov significance, spurious signal) is checked on synthetic
-templates (`tests_diffopt/test_stats.py`). `data.py`, `model.py`, `objective.py` and `train.py` are
-written but not yet run. The command line, the evaluation and the Combine inputs are still to come.
+The study CLI provides `prepare`, `pretrain`, `finetune`, `evaluate`, `combine-inputs` and `produce`.
+The synthetic checks cover the likelihood, spurious signal, task-validated data inputs and chunked
+gradients (`tests_diffopt/`). Preparation, training and evaluation use the JAX environment.
+`combine-inputs` runs in the repository environment and can execute Combine with `--run`.
+
+For task-based skims, set `production_tasks` in the study configuration to the task table used for
+production. The reader checks each task record, its provenance and each Parquet row count before
+building the arrays. A record can declare an empty sample slice for a category and variation. A
+missing record or file with positive recorded rows stops preparation with an input error.
+
+`evaluate` loads the saved fold models and streams each sample and configuration. Each event is scored
+by the model that held out its fold. The output contains compressed Parquet tables of event identifiers,
+folds, hard regions, mass and weight in `evaluation/<category>/regions/`, and `templates.npz` with the
+per-sample mass templates and varied sums indexed by `templates.json`. The latter also records model
+hashes and the evaluated folds. A single-fold pilot uses `evaluate --fold <fold>` and keeps the event
+weights as stored. The fitted-QCD Asimov cards use these hard regions and are written under
+`combine/<category set>/`. The JAX comparison uses the same event and region assignments.
+The JAX objective uses Barlow–Beeston-lite for the simulated event-count uncertainties. The
+reported significance comes from Combine, which applies the configured `mc_stat_threshold`.
+Set `lumi_fb` to the luminosity already stored in the sample weights and task records.
+
+```bash
+PYTHONPATH=src python -m vvv_diffopt prepare <study-config> boosted3 --purpose train
+PYTHONPATH=src python -m vvv_diffopt pretrain <study-config> boosted3 --fold 0
+PYTHONPATH=src python -m vvv_diffopt finetune <study-config> boosted3 --fold 0
+PYTHONPATH=src python -m vvv_diffopt evaluate <study-config> boosted3 --fold 0
+PYTHONPATH=src python -m vvv_diffopt combine-inputs <study-config> boosted3 --fold 0 --run
+```
+
+Use a fresh output directory for a new run. Complete the configured folds before evaluating the
+full category.
 
 Study inputs (`vvv_diffopt.production`, `configs/diffopt/production.json`): fit-region skims of the
 three categories with the unchanged `AnalysisProcessor` and the training config's thresholds as the
@@ -383,8 +411,12 @@ skim cut (as `vvv run --skim-cut`). QCD HT < 400 GeV is excluded and QCD gets th
 other classes get the eight jet variations and the theory-weight columns. `plan` splits each sample
 into tasks of about `events_per_task` events. `run-task` writes the per-chunk skims of one task to
 node-local disk and merges them into `<out>/<sample>/<category>/<configuration>/files_<start>_<stop>.parquet`.
+The study processor consumes one jet configuration at a time and prepares the weight variations for
+the nominal selection. The merge writes Parquet in batches of up to 65,536 rows and validates their
+total before publishing the file.
 It checks the rows against the chunk files and the cutflow, writes the task record
-`<out>/<sample>/_tasks/files_<start>_<stop>.json` (files, cutflow, rows, commit and input hashes) and
+`<out>/<sample>/_tasks/files_<start>_<stop>.json` (files, cutflow, rows, commit, input hashes and
+processing settings) and
 removes its own node-local files. `status` lists the tasks without a record.
 
 ```bash

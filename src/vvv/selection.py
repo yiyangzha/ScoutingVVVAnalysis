@@ -107,6 +107,11 @@ class EventSelection:
     def __call__(self, events, is_mc, configurations=("nominal",), apply_triggers=True):
         """apply_triggers=False gives the categories without their trigger requirement (the
         denominators of trigger efficiencies); the jet veto map applies in both cases."""
+        selected, info = self.iter_configurations(events, is_mc, configurations, apply_triggers)
+        return dict(selected), info
+
+    def iter_configurations(self, events, is_mc, configurations=("nominal",), apply_triggers=True):
+        """Prepare the shared corrections once and build each requested configuration on demand."""
         triggered = category_triggers(events, self.cfg) if apply_triggers else None
         ak4, ak8, electrons, muons = input_collections(events, self.cfg)
         identified = identified_leptons(electrons, muons, self.cfg.objects)
@@ -116,10 +121,7 @@ class EventSelection:
         state = self.corrector.prepare(ak4, ak8, events.ScoutingMET, events.event, is_mc, identified, rho=rho,
                                        gen_jets=events.GenJet if is_mc else None)
 
-        out = {}
-        for name in configurations:
-            if name != "nominal" and not is_mc:
-                continue
+        def select(name):
             ak4_c, ak8_c, k = corrected_collections(self.corrector, state, ak4, ak8, name)
             obj = build_objects(ak4_c, ak8_c, identified, self.cfg.objects)
             obj["met_pt"] = k["met_pt"]
@@ -128,9 +130,12 @@ class EventSelection:
             kept = ~obj["jet_veto"]
             cats = categories(obj, self.cfg.objects)
             obj["categories"] = {c: m & kept & (triggered[c] if apply_triggers else True) for c, m in cats.items()}
-            out[name] = obj
-        return out, {"rho": state.rho, "rho_ok": state.rho_ok, "n_rho_consensus": state.n_rho_consensus,
-                     "ak4_jer_matched": state.ak4_jer_matched}
+            return obj
+
+        selected = ((name, select(name)) for name in configurations if is_mc or name == "nominal")
+        info = {"rho": state.rho, "rho_ok": state.rho_ok, "n_rho_consensus": state.n_rho_consensus,
+                "ak4_jer_matched": state.ak4_jer_matched}
+        return selected, info
 
 
 def category_index(cats):

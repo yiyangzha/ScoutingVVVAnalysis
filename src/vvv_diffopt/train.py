@@ -71,7 +71,7 @@ def chunks(arrays, fields, size):
         yield c
 
 
-def process_info(meta, nominal):
+def process_info(meta, processes, has_theory):
     """Samples of each process, and the processes with theory weights (all their samples)."""
     names = meta["samples"]
     proc_of = {s: vdata.PROCESS_INDEX[meta["process_of_class"][meta["sample_class"][s]]] for s in names}
@@ -79,7 +79,7 @@ def process_info(meta, nominal):
     theory = []
     if meta["theory"]:
         for p in range(stats.QCD):
-            has = {bool(x) for x in np.unique(nominal["has_theory"][nominal["proc"] == p])}
+            has = {bool(x) for x in np.unique(has_theory[processes == p])}
             if has == {True, False}:
                 raise RuntimeError(f"process {stats.PROCESSES[p]} mixes samples with and without theory weights")
             if has == {True}:
@@ -88,12 +88,13 @@ def process_info(meta, nominal):
             "theory_processes": tuple(theory)}
 
 
-def make_setup(cfg, meta, nominal, n_sr):
+def make_setup(cfg, meta, n_ratios, n_sr, processes):
     edges = np.asarray(meta["edges"])
     centres = 0.5 * (edges[:-1] + edges[1:])
     lo, hi = cfg["mass"]["window"]
     window_bins = tuple(int(j) for j in np.nonzero((centres > lo) & (centres < hi))[0])
-    xsec = json.loads(cfg.resolve(cfg["xsec_unc_json"]).read_text())["uncertainties"]
+    xsec = (json.loads(cfg.resolve(cfg["xsec_unc_json"]).read_text())["uncertainties"]
+            if "xsec" in cfg["nuisances"] else {})
     from fnmatch import fnmatchcase
 
     def unc(s):
@@ -103,10 +104,12 @@ def make_setup(cfg, meta, nominal, n_sr):
         return float(vals.pop())
 
     lay = vobj.Layout(n_regions=n_sr + 1, n_bins=len(edges) - 1, n_samples=len(meta["samples"]),
-                      n_ratios=nominal["ratios"].shape[1], jet_variations=tuple(cfg["jet_variations"]),
+                      n_ratios=n_ratios, jet_variations=tuple(cfg["jet_variations"]),
                       window_bins=window_bins, theory=bool(meta["theory"]),
                       smooth_vv=float(cfg["smooth_vv"]) if cfg["smooth_vv"] else 0.0)
-    setup = {"process_info": process_info(meta, nominal), "xsec_unc": {s: unc(s) for s in meta["samples"]},
+    setup = {"process_info": processes,
+             "xsec_unc": {s: unc(s) for p in (1, 2, 3) for s in processes["samples_of"][p]}
+             if "xsec" in cfg["nuisances"] else {},
              "min_region_events": cfg["min_region_events"], "lumi_unc": cfg["lumi_unc"],
              "trigger_unc": cfg["trigger_unc"], "nuisances": tuple(cfg["nuisances"]),
              "tfmc_order": cfg["tfmc_order"], "edges": edges, "lambda_spur": cfg["lambda_spur"],
@@ -136,23 +139,28 @@ class StatsRunner:
 
         @eqx.filter_jit
         def nom_vjp(net, c, tau, g):
-            _, f = eqx.filter_vjp(lambda n: vobj.nominal_chunk_stats(n, c, tau, False, lay_), net)
-            return f(g)[0]
+            values, reverse = eqx.filter_vjp(lambda n: vobj.nominal_chunk_stats(n, c, tau, False, lay_), net)
+            cotangent = jax.tree_util.tree_map(lambda grad, value: grad.astype(value.dtype), g, values)
+            return reverse(cotangent)[0]
 
         @eqx.filter_jit
         def jet_vjp(net, c, tau, v, g):
-            _, f = eqx.filter_vjp(lambda n: vobj.jet_chunk_stats(n, c, tau, False, lay_, v), net)
-            return f(g)[0]
+            values, reverse = eqx.filter_vjp(lambda n: vobj.jet_chunk_stats(n, c, tau, False, lay_, v), net)
+            cotangent = jax.tree_util.tree_map(lambda grad, value: grad.astype(value.dtype), g, values)
+            return reverse(cotangent)[0]
 
         self._nom, self._jet, self._nom_vjp, self._jet_vjp = nom_stats, jet_stats, nom_vjp, jet_vjp
 
     def statistics(self, net, tau, hard):
+        tau = jnp.asarray(tau, dtype=jnp.float32)
+        # Promote before adding chunks so signed sums enter the likelihood in float64.
         st = None
         for c in self.nominal:
             s = self._nom(net, c, tau, hard)
+            s = jax.tree_util.tree_map(lambda value: value.astype(jnp.float64), s)
             st = s if st is None else jax.tree_util.tree_map(jnp.add, st, s)
         V = len(self.lay.jet_variations)
-        st["Yjet"] = jnp.zeros((V, len(stats.PROCESSES), self.lay.n_regions))
+        st["Yjet"] = jnp.zeros((V, len(stats.PROCESSES), self.lay.n_regions), dtype=jnp.float64)
         st["Y2jet"] = jnp.zeros_like(st["Yjet"])
         for v, cs in enumerate(self.jets):
             for c in cs:
@@ -162,14 +170,14 @@ class StatsRunner:
         return st
 
     def backprop(self, net, tau, g):
-        nom_keys = [k for k in g if k not in ("Yjet", "Y2jet")]
-        g_nom = {k: g[k].astype(jnp.float32) for k in nom_keys}
+        tau = jnp.asarray(tau, dtype=jnp.float32)
+        g_jet = {"Yjet": g["Yjet"], "Y2jet": g["Y2jet"]}
+        g_nom = {k: value for k, value in g.items() if k not in g_jet}
         grads = None
         for c in self.nominal:
             gr = self._nom_vjp(net, c, tau, g_nom)
             grads = gr if grads is None else jax.tree_util.tree_map(lambda a, b: a + b if a is not None else None,
                                                                     grads, gr, is_leaf=lambda x: x is None)
-        g_jet = {"Yjet": g["Yjet"].astype(jnp.float32), "Y2jet": g["Y2jet"].astype(jnp.float32)}
         for v, cs in enumerate(self.jets):
             for c in cs:
                 gr = self._jet_vjp(net, c, tau, v, g_jet)
@@ -273,7 +281,6 @@ def finetune(cfg, net, lay, setup, train_runner, val_runner, out_dir):
                                                                       for k, v in vaux.items()}}
             if float(vl) < best[0] and bool(vaux["fit_ok"]):
                 best = (float(vl), net, rec)
-                eqx.tree_serialise_leaves(out_dir / "finetuned.eqx", net)
             log(f"  step {it} tau {tau:.3f}: val hard Z {float(vaux['Z']):.4f} Z_spur {float(vaux['Z_spur']):+.3f} "
                 f"loss {float(vl):.4f} fit_ok {bool(vaux['fit_ok'])}")
         if it == steps:
@@ -281,6 +288,8 @@ def finetune(cfg, net, lay, setup, train_runner, val_runner, out_dir):
             break
         st = train_runner.statistics(net, tau, False)
         (loss, aux), g = loss_grad(st)
+        if not (bool(aux["fit_ok"]) and np.isfinite(float(loss))):
+            raise RuntimeError(f"Fine-tuning step {it}: the profiled training fit did not give a finite, converged loss")
         grads = train_runner.backprop(net, tau, g)
         grads = eqx.tree_at(lambda m: m.pre, grads, replace_fn=lambda _: None)
         upd, state = opt.update(eqx.filter(grads, eqx.is_inexact_array), state)
@@ -289,7 +298,12 @@ def finetune(cfg, net, lay, setup, train_runner, val_runner, out_dir):
         history.append(rec_t)
         if it % fc["eval_every"] == 0:
             log(f"  step {it}: train soft Z {float(aux['Z']):.4f} Z_spur {float(aux['Z_spur']):+.3f} loss {float(loss):.4f}")
-    (out_dir / "finetune_history.json").write_text(json.dumps(history, indent=1))
+    with (out_dir / "finetune_history.json").open("x") as output:
+        json.dump(history, output, indent=1)
+    if best[2] is None:
+        raise RuntimeError("Fine-tuning produced no checkpoint with a converged validation fit")
+    with (out_dir / "finetuned.eqx").open("xb") as output:
+        eqx.tree_serialise_leaves(output, best[1])
     return best
 
 
@@ -298,7 +312,12 @@ def finetune(cfg, net, lay, setup, train_runner, val_runner, out_dir):
 
 def run(cfg, category, test_fold, stages=("pretrain", "finetune")):
     out_dir = cfg.output_dir / "models" / category / f"fold{test_fold}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if "pretrain" in stages:
+        out_dir.mkdir(parents=True)
+    elif "finetune" in stages:
+        for name in ("finetuned.eqx", "finetune_history.json", "train_info.json"):
+            if (out_dir / name).exists():
+                raise FileExistsError(out_dir / name)
     meta, arrays = vdata.load(cfg, category, "train")
     kfold = cfg["kfold"]
     tr_f, va_f, _ = fold_sets(kfold, test_fold)
@@ -314,7 +333,13 @@ def run(cfg, category, test_fold, stages=("pretrain", "finetune")):
     info = {"category": category, "test_fold": test_fold, "train_folds": tr_f, "val_folds": va_f}
     if "pretrain" in stages:
         net, pinfo = pretrain(cfg, net, train, val)
-        eqx.tree_serialise_leaves(out_dir / "pretrained.eqx", net)
+        with (out_dir / "pretrained.eqx").open("xb") as output:
+            eqx.tree_serialise_leaves(output, net)
+        with (out_dir / "model.json").open("x") as output:
+            json.dump({"features": meta["features"], "class_names": meta["class_names"],
+                       "signal_classes": cfg["signal_classes"], "hidden": cfg["hidden"], "n_regions": n_sr + 1,
+                       "indicator_columns": net.pre.indicator_columns, "category": category, "fold": test_fold},
+                      output, indent=1)
         info["pretrain"] = pinfo
     else:
         net = eqx.tree_deserialise_leaves(out_dir / "pretrained.eqx", net)
@@ -324,7 +349,8 @@ def run(cfg, category, test_fold, stages=("pretrain", "finetune")):
         d = np.concatenate([np.asarray(net.signal_logodds(net.class_logits(train["X"][sig][s:s + 200000])))
                             for s in range(0, int(sig.sum()), 200000)])
         net = init_thresholds(net, d, train["w"][sig], n_sr)
-        lay, setup = make_setup(cfg, meta, nominal, n_sr)
+        processes = process_info(meta, nominal["proc"], nominal["has_theory"])
+        lay, setup = make_setup(cfg, meta, nominal["ratios"].shape[1], n_sr, processes)
         jets_tr = [select(arrays[v], tr_f, kfold) for v in cfg["jet_variations"]]
         jets_va = [select(arrays[v], va_f, kfold) for v in cfg["jet_variations"]]
         cs = cfg["finetune"]["chunk_size"]
@@ -332,6 +358,8 @@ def run(cfg, category, test_fold, stages=("pretrain", "finetune")):
         va_run = StatsRunner(lay, val, jets_va, cs)
         best_loss, net_best, rec = finetune(cfg, net, lay, setup, tr_run, va_run, out_dir)
         info["finetune"] = {"best_val_loss": best_loss, "best": rec}
-    (out_dir / "train_info.json").write_text(json.dumps(info, indent=1, default=float))
+    info_path = out_dir / ("train_info.json" if "finetune" in stages else "pretrain_info.json")
+    with info_path.open("x") as output:
+        json.dump(info, output, indent=1, default=float)
     log(f"{category} fold {test_fold}: done -> {out_dir}")
     return out_dir

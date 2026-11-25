@@ -42,6 +42,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+MERGE_BATCH_ROWS = 65536
 
 
 def _sha256(path):
@@ -112,18 +113,28 @@ def _git_commit():
 def _merge(chunk_dir, target):
     """Concatenate the chunk Parquet files of one (category, configuration) into target; returns
     (rows of the chunk files, rows written)."""
-    import pyarrow as pa
     import pyarrow.parquet as pq
 
     files = sorted(chunk_dir.glob("*.parquet"))
-    tables = [pq.read_table(f) for f in files]
-    n_chunks = sum(t.num_rows for t in tables)
-    table = pa.concat_tables(tables)
+    schema = pq.read_schema(files[0])
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        raise FileExistsError(target)
     tmp = target.parent / f".{target.name}.tmp"
-    pq.write_table(table, tmp, compression="zstd")
+    n_chunks = 0
+    with tmp.open("xb") as output, pq.ParquetWriter(output, schema, compression="zstd") as writer:
+        for path in files:
+            with pq.ParquetFile(path) as parquet:
+                if not parquet.schema_arrow.equals(schema):
+                    raise ValueError(f"{path}: chunk schema differs from {files[0]}")
+                n_chunks += parquet.metadata.num_rows
+                for batch in parquet.iter_batches(batch_size=MERGE_BATCH_ROWS):
+                    writer.write_batch(batch)
+    n_written = pq.ParquetFile(tmp).metadata.num_rows
+    if n_chunks != n_written:
+        raise RuntimeError(f"{tmp}: wrote {n_written} rows from {n_chunks} input rows")
     os.replace(tmp, target)
-    return n_chunks, pq.ParquetFile(target).metadata.num_rows
+    return n_chunks, n_written
 
 
 def run_task(cfg, tasks_path, index, tmp_dir, output_dir, workers):
@@ -158,7 +169,7 @@ def run_task(cfg, tasks_path, index, tmp_dir, output_dir, workers):
     tmp_dir = Path(tmp_dir)
     skim_tmp = tmp_dir / "skims"
     proc = AnalysisProcessor(DEFAULT, catalogue, meta, cfg["lumi_fb"], skim_dir=skim_tmp, skim_variations=full,
-                             skim_theory=full, skim_cut=skim_cut, jet_variations=True)
+                             skim_theory=full, skim_cut=skim_cut, jet_variations=True, stream_variations=True)
     # No skipbadfiles: a skim has to cover every file of its range (the normalisation assumes all files).
     runner = processor.Runner(executor=_executor(workers, False), schema=VVVScoutingSchema,
                               chunksize=cfg["chunksize"], xrootdtimeout=cfg["xrootd_timeout"])
@@ -197,6 +208,7 @@ def run_task(cfg, tasks_path, index, tmp_dir, output_dir, workers):
         "cutflow": cutflow, "rho_failures": out["rho_failures"].get(sample, 0),
         "rho_consensus": out["rho_consensus"].get(sample, 0), "lumi_fb": cfg["lumi_fb"],
         "chunksize": cfg["chunksize"], "commit": commit, "config": cfg["_path"], "config_sha256": _sha256(cfg["_path"]),
+        "stream_variations": True, "merge_batch_rows": MERGE_BATCH_ROWS,
         "training_config_sha256": _sha256(cfg["_training_path"]),
         "jms_jmr_sha256": _sha256(DEFAULT.jets.jms_jmr_file), "host": socket.getfqdn(),
         "slurm_job": os.environ.get("SLURM_JOB_ID"), "slurm_array_task": os.environ.get("SLURM_ARRAY_TASK_ID"),

@@ -54,9 +54,12 @@ def region_weights(net, X, tau, hard):
 
 
 def loose_weights(net, X, tau, hard, factor):
+    return loose_weights_from_logits(net.region_logits(X), tau, hard, factor)
+
+
+def loose_weights_from_logits(logits, tau, hard, factor):
     """VV loosened regions: region r's logit raised by log(factor) (the analogue of an SR box loosened by
     factor), restricted to events outside the other SRs (fail or region r), for r = 1..K."""
-    logits = net.region_logits(X)
     R = logits.shape[1]
     bonus = jnp.log(factor) * jnp.eye(R)[1:]  # [K, R]
     boosted = logits[:, None, :] + bonus[None, :, :]  # [N, K, R]

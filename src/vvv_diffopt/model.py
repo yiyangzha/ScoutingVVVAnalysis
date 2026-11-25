@@ -11,6 +11,9 @@ at the thresholds t_1 < ... < t_K, sharpness a) and W initialised to zero: the f
 signal-score slices (doppio's multi-threshold) and can move to any partition.
 """
 
+import json
+from pathlib import Path
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -25,7 +28,7 @@ class Preprocessor(eqx.Module):
     log_mask: jax.Array
     mean: jax.Array
     std: jax.Array
-    indicator: jax.Array  # features with a missing-value indicator input
+    indicator_columns: tuple[int, ...] = eqx.field(static=True)
 
     @classmethod
     def fit(cls, X, w, features, clip_ranges, log_transform):
@@ -45,13 +48,13 @@ class Preprocessor(eqx.Module):
                 ww = aw[v] / aw[v].sum()
                 mean[j] = float((ww * Z[v, j]).sum())
                 std[j] = float(np.sqrt(max((ww * (Z[v, j] - mean[j]) ** 2).sum(), 1e-12)))
-        indicator = (~valid).any(axis=0)
+        indicator_columns = tuple(np.flatnonzero((~valid).any(axis=0)).tolist())
         return cls(jnp.asarray(lo, jnp.float32), jnp.asarray(hi, jnp.float32), jnp.asarray(log_mask),
-                   jnp.asarray(mean, jnp.float32), jnp.asarray(std, jnp.float32), jnp.asarray(indicator))
+                   jnp.asarray(mean, jnp.float32), jnp.asarray(std, jnp.float32), indicator_columns)
 
     @property
     def n_inputs(self):
-        return int(self.lo.shape[0] + int(np.asarray(self.indicator).sum()))
+        return self.lo.shape[0] + len(self.indicator_columns)
 
     def __call__(self, X):
         valid = ~(X < SENTINEL)
@@ -59,7 +62,8 @@ class Preprocessor(eqx.Module):
         Z = jnp.where(self.log_mask & (Z > 0), jnp.log(jnp.maximum(Z, 1e-30)), Z)
         Z = jnp.where(valid, (Z - self.mean) / self.std, 0.0)
         Z = jnp.clip(Z, -8.0, 8.0)
-        miss = (~valid)[:, np.asarray(self.indicator)].astype(jnp.float32)
+        indices = jnp.asarray(self.indicator_columns, dtype=jnp.int32)
+        miss = jnp.take(~valid, indices, axis=1).astype(jnp.float32)
         return jnp.concatenate([Z, miss], axis=1)
 
 
@@ -132,4 +136,18 @@ def init_thresholds(net, d_signal, w_signal, n_sr):
     t = np.array([d_signal[order][np.searchsorted(cw, q)] for q in qs], dtype=np.float64)
     t = np.maximum.accumulate(t + np.arange(n_sr) * 1e-3)
     raw = np.concatenate([t[:1], np.log(np.maximum(np.diff(t), 1e-3))])
-    return eqx.tree_at(lambda m: m.region_t, net, jnp.asarray(raw, jnp.float32))
+    return eqx.tree_at(lambda m: m.region_t, net, jnp.asarray(raw, dtype=net.region_t.dtype))
+
+
+def load_network(checkpoint):
+    """Reload a fold model from its checkpoint and saved static input layout."""
+    checkpoint = Path(checkpoint)
+    layout = json.loads((checkpoint.parent / "model.json").read_text())
+    n_features = len(layout["features"])
+    feature_template = jnp.zeros(n_features, dtype=jnp.float32)
+    preprocessing = Preprocessor(feature_template, feature_template, jnp.zeros(n_features, dtype=bool),
+                                 feature_template, feature_template, tuple(layout["indicator_columns"]))
+    signal_classes = [layout["class_names"].index(c) for c in layout["signal_classes"]]
+    net = Network(preprocessing, layout["hidden"], len(layout["class_names"]), layout["n_regions"], signal_classes,
+                  jax.random.PRNGKey(0))
+    return eqx.tree_deserialise_leaves(checkpoint, net), layout

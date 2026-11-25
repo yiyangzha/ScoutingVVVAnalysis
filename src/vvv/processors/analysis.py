@@ -110,6 +110,7 @@ class AnalysisProcessor(processor.ProcessorABC):
         blind=True,
         blind_window=(50.0, 150.0),
         smooth_factors=(2.0,),
+        stream_variations=False,
     ):
         """
         samples: {name: Sample}; metadata: {name: metadata record} (MC);
@@ -118,6 +119,7 @@ class AnalysisProcessor(processor.ProcessorABC):
         skim_cut: {category: thresholds}: skim only events passing the thresholds other than
         the mass-fit branch, with the mass-fit branch inside the mass axis (what _fill keeps);
         smooth_factors: SR-box loosening factors of the mass_smooth histogram (legacy default 2).
+        stream_variations: build and consume each jet configuration separately.
         """
         self.cfg = cfg
         self.samples = samples
@@ -136,6 +138,7 @@ class AnalysisProcessor(processor.ProcessorABC):
         self.blind = blind
         self.blind_window = blind_window
         self.smooth_factors = tuple(float(f) for f in smooth_factors)
+        self.stream_variations = stream_variations
         self._selection = None
         self._models = None
 
@@ -177,21 +180,27 @@ class AnalysisProcessor(processor.ProcessorABC):
 
         weights = SampleWeights(sample, self.metadata.get(dataset, {}))
         w_nominal = weights.nominal(events) * (self.lumi_fb if sample.is_mc else 1.0)
-        w_variations = weights.variations(events)
+        w_variations = {} if self.stream_variations else weights.variations(events)
 
         # Jet variations matter only for histograms (or explicitly skimmed variations).
         vary = sample.is_mc and self.jet_variations and (bool(self.model_dirs) or self.skim_variations)
         configurations = ("nominal",) + (self.cfg.jet_variations if vary else ())
-        selected, info = self.selection(events, sample.is_mc, configurations)
+        if self.stream_variations:
+            selected, info = self.selection.iter_configurations(events, sample.is_mc, configurations)
+        else:
+            by_configuration, info = self.selection(events, sample.is_mc, configurations)
+            selected = by_configuration.items()
         out["rho_failures"][dataset] = int((~info["rho_ok"]).sum())
         out["rho_consensus"][dataset] = int(info["n_rho_consensus"])
         event_number = ak.to_numpy(events.event)
         ids = {**passthrough(events, sample.is_mc), **trigger_columns(events, self.cfg)}
         chunk_id = _chunk_id(events.metadata)
 
-        for config_name, obj in selected.items():
+        for config_name, obj in selected:
             if config_name == "nominal":
                 out["cutflow"][dataset]["jet_veto_rejected"] = int(obj["jet_veto"].sum())
+                if self.stream_variations:
+                    w_variations = weights.variations(events)
             for category in CATEGORIES:
                 mask = ak.to_numpy(obj["categories"][category])
                 if config_name == "nominal":
@@ -221,6 +230,9 @@ class AnalysisProcessor(processor.ProcessorABC):
                 if category in self.model_dirs:
                     self._fill(out, dataset, sample, category, config_name, columns, event_number[mask], w,
                                {k: v[mask] for k, v in w_variations.items()} if config_name == "nominal" else {})
+            if self.stream_variations:
+                del obj, w_variations
+                w_variations = {}
         return out
 
     def _fit_region(self, columns, category):
