@@ -1,0 +1,467 @@
+# Stage-2 One-Factor-at-a-Time (OFAT) Study Configuration
+# Covers all 27 Paradigm A (14) and Paradigm B (13) arms on identical folds, pool, and evaluation.
+
+defaults:
+  n_folds: 5
+  pool_mass_min_gev: 20.0
+  pool_mass_max_gev: 250.0
+  decor_mass_min_gev: 20.0
+  decor_mass_max_gev: 250.0
+  neg_weight_mode: "drop"
+  blend_alphas: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+  base_seed: 20261213
+  decor_mode: "none"
+  lambda_decor: 0.0
+  filter_mode: "raw_sym"
+  mass_axis: "msd"
+  gen0lep_downweight: 1.0
+  n_srs_per_category: 3
+  mask_fit_cone_pairs: true
+
+hpo_spaces:
+  xgb:
+    max_rounds: 2500
+    eval_period: 20
+    warmup_rounds: 100
+    patience_rounds: 500
+    early_stop_rel_delta: 0.0001
+    stop_metric: "pw_eff_1e3"
+    bootstrap_reps: 200
+    bootstrap_seed_base: 23000
+    trials:
+      - {max_depth: 5, learning_rate: 0.05, min_child_weight: 5.0, reg_lambda: 2.0, colsample_bytree: 0.75, subsample: 0.8, tail_alpha: 6.0}
+      - {max_depth: 6, learning_rate: 0.04, min_child_weight: 5.0, reg_lambda: 2.0, colsample_bytree: 0.70, subsample: 0.8, tail_alpha: 6.0}
+      - {max_depth: 5, learning_rate: 0.04, min_child_weight: 10.0, reg_lambda: 5.0, colsample_bytree: 0.75, subsample: 0.8, tail_alpha: 8.0}
+      - {max_depth: 6, learning_rate: 0.03, min_child_weight: 10.0, reg_lambda: 5.0, colsample_bytree: 0.65, subsample: 0.8, tail_alpha: 8.0}
+      - {max_depth: 7, learning_rate: 0.03, min_child_weight: 15.0, reg_lambda: 8.0, colsample_bytree: 0.60, subsample: 0.8, tail_alpha: 4.0}
+      - {max_depth: 4, learning_rate: 0.06, min_child_weight: 20.0, reg_lambda: 10.0, colsample_bytree: 0.80, subsample: 0.8, tail_alpha: 4.0}
+  lgb:
+    max_rounds: 2500
+    eval_period: 20
+    warmup_rounds: 100
+    patience_rounds: 500
+    early_stop_rel_delta: 0.0001
+    stop_metric: "pw_eff_1e3"
+    bootstrap_reps: 200
+    bootstrap_seed_base: 23000
+    trials:
+      - {num_leaves: 23, min_child_samples: 100, learning_rate: 0.05, reg_lambda: 5.0, colsample_bytree: 0.75, subsample: 0.8, tail_alpha: 6.0}
+      - {num_leaves: 31, min_child_samples: 80, learning_rate: 0.04, reg_lambda: 2.0, colsample_bytree: 0.70, subsample: 0.8, tail_alpha: 6.0}
+      - {num_leaves: 15, min_child_samples: 200, learning_rate: 0.05, reg_lambda: 12.0, colsample_bytree: 0.80, subsample: 0.8, tail_alpha: 8.0}
+      - {num_leaves: 47, min_child_samples: 120, learning_rate: 0.03, reg_lambda: 5.0, colsample_bytree: 0.65, subsample: 0.8, tail_alpha: 8.0}
+      - {num_leaves: 63, min_child_samples: 100, learning_rate: 0.03, reg_lambda: 4.0, colsample_bytree: 0.70, subsample: 0.8, tail_alpha: 4.0}
+      - {num_leaves: 31, min_child_samples: 150, learning_rate: 0.04, reg_lambda: 8.0, colsample_bytree: 0.75, subsample: 0.8, tail_alpha: 4.0}
+  catboost:
+    max_rounds: 2500
+    eval_period: 20
+    warmup_rounds: 100
+    patience_rounds: 500
+    early_stop_rel_delta: 0.0001
+    stop_metric: "pw_eff_1e3"
+    bootstrap_reps: 200
+    bootstrap_seed_base: 23000
+    trials:
+      - {depth: 6, learning_rate: 0.05, l2_leaf_reg: 5.0, tail_alpha: 6.0}
+      - {depth: 6, learning_rate: 0.04, l2_leaf_reg: 8.0, tail_alpha: 8.0}
+      - {depth: 5, learning_rate: 0.06, l2_leaf_reg: 5.0, tail_alpha: 4.0}
+      - {depth: 7, learning_rate: 0.04, l2_leaf_reg: 10.0, tail_alpha: 6.0}
+      - {depth: 5, learning_rate: 0.05, l2_leaf_reg: 3.0, tail_alpha: 8.0}
+      - {depth: 7, learning_rate: 0.03, l2_leaf_reg: 6.0, tail_alpha: 4.0}
+  plr:
+    max_epochs: 40
+    patience: 10
+    early_stop_rel_delta: 0.0001
+    batch_size: 1024
+    hpo_train_fraction: 0.30
+    tail_alpha_ref: 6.0
+    lr_schedule: "warmup_cosine"
+    warmup_epochs: 1
+    cosine_epochs: 36
+    lr_floor_ratio: 0.01
+    lr_floor_tail_epochs: 3
+    dropout: 0.35
+    freq_scale: 0.03
+    sampler: "weighted_replace"
+    weight_transform: "raw"
+    stop_metric: "ema05_pw_eff_1e3_guarded"
+    ema_alpha: 0.5
+    min_ckpt_epoch: 4
+    min_early_stop_epoch: 20
+    decor_guard_factor: 2.0
+    decor_guard_nsigma: 3.0
+    decor_ref_epochs: 3
+    decor_guard_boot_n: 200
+    trials:
+      - {width: 128, n_blocks: 3, n_freq: 8, lr: 0.00015, weight_decay: 0.01, tail_alpha: 6.0}
+      - {width: 128, n_blocks: 3, n_freq: 12, lr: 0.00010, weight_decay: 0.02, tail_alpha: 8.0}
+      - {width: 160, n_blocks: 3, n_freq: 8, lr: 0.00010, weight_decay: 0.01, tail_alpha: 6.0}
+      - {width: 96, n_blocks: 3, n_freq: 8, lr: 0.00020, weight_decay: 0.02, tail_alpha: 4.0}
+  epart:
+    max_epochs: 40
+    patience: 10
+    early_stop_rel_delta: 0.0001
+    batch_size: 1024
+    hpo_train_fraction: 0.30
+    tail_alpha_ref: 6.0
+    lr_schedule: "warmup_cosine"
+    warmup_epochs: 1
+    cosine_epochs: 36
+    lr_floor_ratio: 0.01
+    lr_floor_tail_epochs: 3
+    dropout: 0.2
+    sampler: "weighted_replace"
+    weight_transform: "raw"
+    stop_metric: "ema05_pw_eff_1e3_guarded"
+    ema_alpha: 0.5
+    min_ckpt_epoch: 4
+    min_early_stop_epoch: 20
+    decor_guard_factor: 2.0
+    decor_guard_nsigma: 3.0
+    decor_ref_epochs: 3
+    decor_guard_boot_n: 200
+    trials:
+      - {d_model: 64, n_heads: 4, n_layers: 3, lr: 0.0003, weight_decay: 0.01, tail_alpha: 6.0}
+      - {d_model: 64, n_heads: 4, n_layers: 4, lr: 0.0003, weight_decay: 0.01, tail_alpha: 8.0}
+      - {d_model: 96, n_heads: 4, n_layers: 3, lr: 0.0002, weight_decay: 0.01, tail_alpha: 6.0}
+      - {d_model: 80, n_heads: 4, n_layers: 3, lr: 0.0005, weight_decay: 0.01, tail_alpha: 4.0}
+    trials_by_split:
+      per_ch:
+        - {d_model: 64, n_heads: 4, n_layers: 3, lr: 0.0003, weight_decay: 0.01, tail_alpha: 6.0}
+        - {d_model: 64, n_heads: 4, n_layers: 4, lr: 0.0003, weight_decay: 0.01, tail_alpha: 8.0}
+        - {d_model: 96, n_heads: 4, n_layers: 3, lr: 0.0002, weight_decay: 0.01, tail_alpha: 6.0}
+        - {d_model: 80, n_heads: 4, n_layers: 3, lr: 0.0005, weight_decay: 0.01, tail_alpha: 4.0}
+      2ch:
+        - {d_model: 112, n_heads: 4, n_layers: 3, lr: 0.0003, weight_decay: 0.01, tail_alpha: 6.0}
+        - {d_model: 128, n_heads: 4, n_layers: 3, lr: 0.0003, weight_decay: 0.01, tail_alpha: 8.0}
+        - {d_model: 144, n_heads: 8, n_layers: 4, lr: 0.0002, weight_decay: 0.01, tail_alpha: 6.0}
+        - {d_model: 144, n_heads: 4, n_layers: 3, lr: 0.0005, weight_decay: 0.01, tail_alpha: 4.0}
+      1ch:
+        - {d_model: 144, n_heads: 4, n_layers: 3, lr: 0.0003, weight_decay: 0.01, tail_alpha: 6.0}
+        - {d_model: 144, n_heads: 8, n_layers: 4, lr: 0.0003, weight_decay: 0.01, tail_alpha: 8.0}
+        - {d_model: 192, n_heads: 8, n_layers: 4, lr: 0.0002, weight_decay: 0.01, tail_alpha: 6.0}
+        - {d_model: 160, n_heads: 8, n_layers: 4, lr: 0.0005, weight_decay: 0.01, tail_alpha: 4.0}
+
+arms:
+  # --- Paradigm A (14 arms, per_ch across 5 conf7_unified channels) ---
+  a_ref_xgb_tailfp:
+    paradigm: A
+    ablation_dim: reference
+    family: xgb
+    split: per_ch
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+    gen0lep_downweight: 1.0
+
+  a_xgb_bce:
+    paradigm: A
+    ablation_dim: loss
+    family: xgb
+    split: per_ch
+    target_mode: binary
+    loss_mode: bce
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  a_lgb_tailfp:
+    paradigm: A
+    ablation_dim: model
+    family: lgb
+    split: per_ch
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  a_catboost_tailfp:
+    paradigm: A
+    ablation_dim: model
+    family: catboost
+    split: per_ch
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  a_plr_tailfp_nodecor:
+    paradigm: A
+    ablation_dim: model
+    family: plr
+    split: per_ch
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  a_epart_tailfp_nodecor:
+    paradigm: A
+    ablation_dim: model
+    family: epart
+    split: per_ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  a_plr_tailfp_disco:
+    paradigm: A
+    ablation_dim: decorrelation
+    family: plr
+    split: per_ch
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: msd
+
+  a_epart_tailfp_disco:
+    paradigm: A
+    ablation_dim: decorrelation
+    family: epart
+    split: per_ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: msd
+
+  a_xgb_tailfp_cls6:
+    paradigm: A
+    ablation_dim: target
+    family: xgb
+    split: per_ch
+    target_mode: cls6
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  a_xgb_tailfp_cls8:
+    paradigm: A
+    ablation_dim: target
+    family: xgb
+    split: per_ch
+    target_mode: cls8
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  a_xgb_tailfp_gen0lep:
+    paradigm: A
+    ablation_dim: target_0lep_weight
+    family: xgb
+    split: per_ch
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+    gen0lep_downweight: 0.25
+
+  a_plr_tailfp_disco_mreg:
+    paradigm: A
+    ablation_dim: fit_mass
+    family: plr
+    split: per_ch
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: mreg
+
+  a_epart_tailfp_disco_mreg:
+    paradigm: A
+    ablation_dim: fit_mass
+    family: epart
+    split: per_ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: mreg
+
+  a_blend_gbdt_nn:
+    paradigm: A
+    ablation_dim: blend
+    family: blend
+    split: per_ch
+    gbdt_arm: a_ref_xgb_tailfp
+    nn_arm: a_epart_tailfp_disco
+    blend_modes: [logit]
+
+  # --- Paradigm B (13 arms) ---
+  b_ref_1ch_raw_disco:
+    paradigm: B
+    ablation_dim: reference
+    family: epart
+    split: 1ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: msd
+
+  b_2ch_raw_disco:
+    paradigm: B
+    ablation_dim: split
+    family: epart
+    split: 2ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: msd
+
+  b_1ch_filt_disco:
+    paradigm: B
+    ablation_dim: tokens
+    family: epart
+    split: 1ch
+    filter_mode: score_filt
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: msd
+
+  b_1ch_raw_nodecor:
+    paradigm: B
+    ablation_dim: decorrelation
+    family: epart
+    split: 1ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  b_1ch_raw_stratdisco:
+    paradigm: B
+    ablation_dim: decorrelation
+    family: epart
+    split: 1ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: strat_disco
+    lambda_decor: 0.8
+    mass_axis: msd
+
+  b_1ch_raw_mode:
+    paradigm: B
+    ablation_dim: decorrelation
+    family: epart
+    split: 1ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: mode
+    lambda_decor: 1.0
+    mass_axis: msd
+
+  b_1ch_raw_disco_cls6:
+    paradigm: B
+    ablation_dim: target
+    family: epart
+    split: 1ch
+    filter_mode: raw_sym
+    target_mode: cls6
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: msd
+
+  b_1ch_raw_disco_cls8:
+    paradigm: B
+    ablation_dim: target
+    family: epart
+    split: 1ch
+    filter_mode: raw_sym
+    target_mode: cls8
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: msd
+
+  b_1ch_raw_disco_mreg:
+    paradigm: B
+    ablation_dim: fit_mass
+    family: epart
+    split: 1ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: mreg
+
+  b_unified_xgb_tailfp:
+    paradigm: B
+    ablation_dim: pooling_vs_arch
+    family: xgb
+    split: 1ch
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  b_unified_xgb_tailfp_cls6:
+    paradigm: B
+    ablation_dim: pooling_target
+    family: xgb
+    split: 1ch
+    target_mode: cls6
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  b_unified_xgb_tailfp_cls8:
+    paradigm: B
+    ablation_dim: pooling_target
+    family: xgb
+    split: 1ch
+    target_mode: cls8
+    loss_mode: tail_fp
+    decor_mode: none
+    lambda_decor: 0.0
+    mass_axis: msd
+
+  b_blend_gbdt_nn:
+    paradigm: B
+    ablation_dim: blend
+    family: blend
+    split: 1ch
+    gbdt_arm: b_unified_xgb_tailfp
+    nn_arm: b_ref_1ch_raw_disco
+    blend_modes: [logit, rank]
+
+supplementary_arms:
+  b_1ch_raw_disco_conepairs_unmasked:
+    paradigm: B
+    ablation_dim: supplementary_control
+    control_of: b_ref_1ch_raw_disco
+    family: epart
+    split: 1ch
+    filter_mode: raw_sym
+    target_mode: binary
+    loss_mode: tail_fp
+    decor_mode: disco
+    lambda_decor: 0.5
+    mass_axis: msd
+    mask_fit_cone_pairs: false

@@ -733,7 +733,47 @@ src/vvv_diffopt/gbdt_track.py  fold-aligned CvM-decorrelated GBDT reference trai
 src/vvv_diffopt/v2_train.py    dual-track training, quantile score calibration, and joint SR optimization
 configs/diffopt/               study production config
 tests_diffopt/                 study checks (plain scripts, JAX environment)
+studies/paradigm_ab/           model study: Event ParT, neural and GBDT models, DiffOpt fit, Combine evaluation
 ```
+
+### Paradigm A/B model study (`studies/paradigm_ab/`)
+
+The study compares event classifiers on one hadronic pre-selection and the same five folds.
+Paradigm A trains a classifier per channel on tabular features or object tokens. Paradigm B
+trains one unified or two channel classifiers on symmetric inputs with mass decorrelation. The arms
+are defined in `ml/stage2_arms.yaml`.
+
+```
+skim/      skim production (run_v26_skim_v2.py), task lists, blinded data products
+ml/        arrays (build_v26_arrays.py), features, Event Particle Transformer (event_part_v26.py),
+           neural (PLR, Event ParT), GBDT (XGBoost, LightGBM, CatBoost) and blend backends,
+           one arm and fold (stage2_run_arm.py), Slurm planner (submit_stage2_prod.py),
+           fold aggregation and screening
+stage34/   model loading and score caches, templates, SR threshold optimisation with
+           vvv_diffopt (v26_diffopt_fit.py), fail-region edge scan, Combine evaluation
+plotting/  CMS figure style, figure functions and a figure checker
+```
+
+`ml/locations.py` sets the locations. `VVV_PARADIGM_AB` is the study data directory (default
+`${VVV_WORK}/paradigm_ab`), `VVV_PY` the Python of the repository environment and `VVV_ML_JAX_PY` the
+Python of the JAX environment. The data file list and luminosity mask are read from
+`20261201_data_v6_skim/`, and the reference task list from `20261123_diffopt_prod/`, both next to
+the study data directory.
+
+```bash
+cd studies/paradigm_ab
+export VVV_PARADIGM_AB=<study data directory>
+$VVV_PY ml/build_v26_arrays.py --out-dir $VVV_PARADIGM_AB/arrays_v2
+$VVV_PY ml/stage2_run_arm.py --arm <arm> --test-fold 0            # neural arms: $VVV_ML_JAX_PY
+$VVV_PY ml/submit_stage2_prod.py --phase phase1 --dry-run         # plan the Slurm jobs
+$VVV_PY stage34/score_cache_builder.py --help                     # MC and data score caches
+$VVV_ML_JAX_PY stage34/v26_diffopt_fit.py --help                  # threshold fit of one test fold
+$VVV_PY stage34/v26_combine_eval.py --fold-dirs <five fold directories> --out-dir <out>
+```
+
+The tests are next to the code (`test_*.py`). The `stage34` tests run with pytest in the repository
+environment and as scripts in the JAX environment. Tests that compare with earlier versions or
+pilot outputs read them from the study data directory.
 
 ### Differentiable optimisation v2 overhaul (`src/vvv_diffopt/`)
 
