@@ -8,13 +8,19 @@ which neither trained nor monitored on it. K is the kfold the training recorded,
 and the directories must be exactly fold0..fold<K-1> (fold_directories).
 """
 
+from __future__ import annotations
+
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import xgboost as xgb
+
+try:
+    import xgboost as xgb
+except ImportError:
+    xgb = None
 
 SENTINEL = -990.0
 CLASSES = ("VVV", "VH", "Top", "VV", "VJets", "QCD")
@@ -139,6 +145,8 @@ class CategoryModel:
 
     @classmethod
     def load(cls, model_dir, tree):
+        if xgb is None:
+            raise ImportError("xgboost is required for CategoryModel.load")
         base = Path(model_dir) / tree
         folds = fold_directories(base)
         branch = json.loads((folds[0] / "branch.json").read_text())[tree]
@@ -173,6 +181,8 @@ class CategoryModel:
 
     def predict(self, columns, event):
         """Softmax class probabilities (n_events, 6), each event scored by its fold's model."""
+        if xgb is None:
+            raise ImportError("xgboost is required for CategoryModel.predict")
         x = standardize(columns, self.features, self.clip_ranges, self.log_transform)
         folds = fold_of(event, self.k)
         proba = np.zeros((len(x), len(CLASSES)))

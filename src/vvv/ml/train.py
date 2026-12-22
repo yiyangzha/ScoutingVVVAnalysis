@@ -251,16 +251,61 @@ class DecorState:
     """
 
     def __init__(self, Z, w, is_qcd, cfg, device):
-        import torch
+        try:
+            import torch
+        except ModuleNotFoundError:
+            if device == "cuda":
+                raise
+            torch = None
 
         self.torch = torch
         self.device = device
+        n_bins = cfg["decor_n_bins"]
+        self.idx = np.flatnonzero(is_qcd)
+        if torch is None:
+            from scipy.special import expit
+
+            dt = np.float64 if cfg.get("decor_dtype", "float64") == "float64" else np.float32
+            self.dtype = dt
+            self.chunk = int(cfg.get("decor_chunk", 250_000))
+            wq = np.asarray(w[self.idx], dtype=dt)
+            self.w = wq
+            self.total_w = float(wq.sum())
+            self.features = []
+            for j in range(Z.shape[1]):
+                z_all = Z[:, j]
+                edges = np.linspace(z_all.min(), z_all.max(), n_bins + 1)
+                tau = cfg["decor_bin_tau_scale"] * (edges[1] - edges[0])
+                z = np.asarray(z_all[self.idx], dtype=dt)[:, None]
+                e = np.asarray(edges, dtype=dt)
+                if tau > 0:
+                    m = expit((z - e[None, :-1]) / tau) * expit((e[None, 1:] - z) / tau)
+                else:
+                    m = np.zeros((len(self.idx), n_bins), dtype=dt)
+                row = m.sum(axis=1, keepdims=True)
+                hard = np.clip(np.searchsorted(e[1:-1], z[:, 0], side="left"), 0, n_bins - 1)
+                oh = np.eye(n_bins, dtype=dt)[hard]
+                m = np.where(row > EPS, m / np.maximum(row, EPS), oh)
+                del row, hard, oh, z
+                bin_tot = wq @ m
+                keep = bin_tot > EPS
+                self.features.append({
+                    "m": np.ascontiguousarray(m[:, keep]),
+                    "bin_tot": bin_tot[keep],
+                    "rho": bin_tot[keep] / self.total_w,
+                })
+                del m
+            self.c = np.asarray(
+                threshold_grid(cfg["decor_tail_min_prob"], cfg["decor_tail_n"], cfg["decor_n_thresholds"]),
+                dtype=dt,
+            )
+            self.score_tau = cfg["decor_score_tau"]
+            return
+
         # float64 matches legacy numpy; float32 is much faster on T4s (decor_dtype in the config).
         dt = torch.float64 if cfg.get("decor_dtype", "float64") == "float64" else torch.float32
         self.dtype = dt
         self.chunk = int(cfg.get("decor_chunk", 1_000_000))
-        n_bins = cfg["decor_n_bins"]
-        self.idx = np.flatnonzero(is_qcd)
         wq = torch.as_tensor(w[self.idx], dtype=dt, device=device)
         self.w = wq
         self.total_w = wq.sum()
@@ -298,10 +343,68 @@ class DecorState:
         others = torch_cat_without(self.torch, z, k)
         return z[:, k] - self.torch.logsumexp(others, dim=1), others
 
+    def _score_np(self, z, k):
+        from scipy.special import logsumexp
+
+        others = np.concatenate([z[:, :k], z[:, k + 1:]], axis=1)
+        return z[:, k] - logsumexp(others, axis=1), others
+
     def __call__(self, margins, with_grad=True):
         """(raw penalty, grad (n_qcd, K), hess (n_qcd, K)) for margins of the QCD events."""
         torch = self.torch
         dt = self.dtype
+        if torch is None:
+            from scipy.special import expit, softmax as sp_softmax
+
+            z = np.asarray(margins[self.idx], dtype=dt)
+            n, K = z.shape
+            T = float(len(self.c))
+            w, W = self.w, self.total_w
+            chunks = self._chunks(n)
+            total = 0.0
+            grad = np.zeros_like(z) if with_grad else None
+            hess = np.zeros_like(z) if with_grad else None
+            for k in range(K):
+                g_num = np.zeros(len(self.c), dtype=dt)
+                local_num = [np.zeros((len(f["rho"]), len(self.c)), dtype=dt) for f in self.features]
+                for sl in chunks:
+                    s, _ = self._score_np(z[sl], k)
+                    wsig = w[sl, None] * expit((s[:, None] - self.c[None, :]) / self.score_tau)
+                    g_num += wsig.sum(axis=0)
+                    for f, acc in zip(self.features, local_num):
+                        acc += f["m"][sl].T @ wsig
+                g = g_num / W
+                var = g * (1.0 - g)
+                a = 1.0 / np.maximum(var, EFF_NORM_FLOOR)
+                a_d = np.where(var > EFF_NORM_FLOOR, -(1.0 - 2.0 * g) * a * a, np.zeros_like(a))
+                per_feature = []
+                for f, acc in zip(self.features, local_num):
+                    delta = acc / (f["rho"] * W)[:, None] - g[None, :]
+                    wd = f["rho"][:, None] * delta * a[None, :]
+                    total += float((wd * delta).sum() / T)
+                    global_term = wd.sum(axis=0) / W - a_d * (f["rho"][:, None] * delta * delta).sum(axis=0) / (2.0 * W)
+                    per_feature.append((wd / f["bin_tot"][:, None], global_term))
+                if not with_grad:
+                    continue
+                for sl in chunks:
+                    s, others = self._score_np(z[sl], k)
+                    sig = expit((s[:, None] - self.c[None, :]) / self.score_tau)
+                    w_dsig = w[sl, None] * sig * (1.0 - sig) / self.score_tau
+                    s_grad = np.zeros(len(s), dtype=dt)
+                    s_hess = np.zeros(len(s), dtype=dt)
+                    for f, (wd_bt, global_term) in zip(self.features, per_feature):
+                        wc = w_dsig * (f["m"][sl] @ wd_bt - global_term[None, :])
+                        s_grad += 2.0 * wc.sum(axis=1) / T
+                        s_hess += 2.0 * (wc * wc).sum(axis=1) / T
+                    q = sp_softmax(others, axis=1)
+                    q = np.concatenate([q[:, :k], np.zeros((len(s), 1), dtype=dt), q[:, k:]], axis=1)
+                    grad[sl] -= s_grad[:, None] * q
+                    grad[sl, k] += s_grad
+                    hess[sl] += s_hess[:, None] * q * q
+                    hess[sl, k] += s_hess
+            if not with_grad:
+                return total, None, None
+            return total, grad.astype(np.float64), np.maximum(hess, HESS_FLOOR).astype(np.float64)
         z = torch.as_tensor(margins[self.idx], dtype=dt, device=self.device)
         n, K = z.shape
         T = float(len(self.c))

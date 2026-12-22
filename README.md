@@ -366,7 +366,7 @@ as `--skim-dir` on the same events.
 ### Differentiable optimisation study (branch `purdue-20261119-diffopt`)
 
 A parallel study for the hadronic categories (boosted3, boosted2_resolved, boosted2_unresolved). It
-leaves the chain above unchanged. A network pre-trained on the six MC classes is fine-tuned on the
+leaves the chain above unchanged. A network pre-trained on the MC classifier labels is fine-tuned on the
 expected significance of the same mass-fit likelihood as the datacards (QCD from the fail region times
 a transfer factor, the lnN nuisances, MC statistics). The signal regions are soft during training and
 hard at the end, and a spurious-signal term penalises QCD sculpting under the signal. The program is
@@ -377,6 +377,17 @@ The study CLI provides `prepare`, `pretrain`, `finetune`, `evaluate`, `combine-i
 The synthetic checks cover the likelihood, spurious signal, task-validated data inputs and chunked
 gradients (`tests_diffopt/`). Preparation, training and evaluation use the JAX environment.
 `combine-inputs` runs in the repository environment and can execute Combine with `--run`.
+Standalone pre-training reads the nominal input features, weights, folds and class labels. Fine-tuning
+reloads the saved preprocessing and network layout. It forms the training and validation roles one
+input configuration at a time and releases each unsplit archive before the next configuration.
+The network uses float32 on the GPU. The accumulated statistics and likelihood fits use float64.
+For a retained event with physical weight `w` and prescale `P`, the training templates use `P*w`
+for the yield and `P*w^2` for the simulated statistical variance. The fold exposure rescales both
+moments once. Full held-out evaluation uses the physical weights without prescaling.
+Fold-specific stratified training archives may store the positive integer event `prescale`.
+Their `event_prescale_configurations` metadata lists the configurations using that column,
+and `training_model_fold` identifies their model. The loader reconstructs the same physical
+variance with each row's prescale. An archive without this column uses its sample prescale.
 
 For task-based skims, set `production_tasks` in the study configuration to the task table used for
 production. The reader checks each task record, its provenance and each Parquet row count before
@@ -392,7 +403,75 @@ weights as stored. The fitted-QCD Asimov cards use these hard regions and are wr
 `combine/<category set>/`. The JAX comparison uses the same event and region assignments.
 The JAX objective uses Barlow–Beeston-lite for the simulated event-count uncertainties. The
 reported significance comes from Combine, which applies the configured `mc_stat_threshold`.
+The JAX spurious-signal profile uses the Combine signal-strength range `[-5, 10]`. When the
+solution reaches an endpoint, an independent nuisance start checks the fit there. Accepted pairs
+require a converged free fit whose likelihood is at least that of the feasible null. If their
+ordering is inverted, the solver continues the original free branch and reprofiles the pair. The
+diagnostics record the raw likelihood-ratio statistic, ordering and endpoint status. Checkpoint
+selection requires converged hard-region validation. Hard validation and the final JAX cross-check
+use paired multi-start likelihood fits on CPU. GPU training still uses the differentiable soft
+objective. Enable both backends (`JAX_PLATFORMS=cuda,cpu`) for GPU runs. Each scheduled hard
+validation writes the float64 sufficient statistics, model and fit diagnostics in `hard_candidates/`
+so the checkpoint selection can be replayed without processing the input events again.
+
+Set `box_regions` in the study config to turn on jointly trained class-wise region boxes.
+Its `seeds` JSON has one entry per category and fold, `candidate` chooses a named initial
+partition, and `temperature_scale` controls sigmoid softness in background log-odds.
+Each background classifier label supplies a separate threshold per region on
+`log(p_VVV + p_VH) - log(p_background)`. The default labels are Top, VV, V+jets and QCD.
+An explicit priority makes the regions exclusive and sends any
+unmatched event to the fail region. Thresholds, the shared MLP and its classification
+layer receive gradients from the same profiled objective. Candidate replay records the
+thresholds and both threshold and classifier gradients. The optional `finetuned_model.json`
+sidecar identifies the box checkpoint and records the initial thresholds and provenance.
+`box_regions.threshold_learning_rate` can specify the step size in log-odds units, with
+the general fine-tuning learning rate as its default. Both Adam updates use the same loss gradient.
+Each evaluation records the per-fold layout digest alongside the checkpoint digest.
+An initializer candidate can also record `background_priors` in the corresponding
+background axis order. This adds a threshold per SR on the combined background score,
+computed from the individual signal-to-background log odds and those fixed priors.
+The additional threshold and network share the same systematic profile objective.
+
+An optional `classifier_subclasses` mapping partitions a background label into named
+subclasses with exact sample lists. Each subclass supplies one classifier output and
+one axis of every SR box. All samples of the parent label must appear exactly once.
+The trainer uses archived sample indices to build the expanded labels. The evaluator
+checks them against the saved classifier layout and keeps the parent process in the
+physics templates and nuisance inputs.
+
+Set `pretrain.qcd_sample_scales` to a mapping from QCD sample names to factors of at least one.
+This supervised mode equalises the class totals and assigns sample shares within each class using
+the signed selected physical yield. Individual cross-entropy weights are positive and clipped
+within each sample before restoring its share. The mapping changes QCD shares during training.
+Validation uses physical shares for both arms, and likelihood training and final evaluation use the
+original physical event weights. An empty mapping gives the same sample-share procedure without a boost.
+An expanded classifier defaults to this physical sample-share procedure. Pretraining records the
+training and validation cross-entropy by epoch and the selected epoch in `pretrain_info.json`.
+Set `pretrain.preprocessing` to `frozen_physical` to keep the standardisation fitted with
+the original absolute physical training weights fixed during supervised optimisation. The
+`frozen_class_balanced` setting fits the standardisation with the supervised sample-balanced
+weights and freezes the resulting transform. The historical default `legacy_trainable_physical`
+is available for reproduction. All settings keep the transform fixed during likelihood training.
+For features with a documented additional missing sentinel, `pretrain.missing_values` maps the
+feature name to the stored value. Those values contribute to the missing indicators and are
+excluded from the standardisation. Checkpoint layouts preserve the same mask for region evaluation.
 Set `lumi_fb` to the luminosity already stored in the sample weights and task records.
+The fit diagnostics include the background-only saturated deviance on weighted simulation and
+Jensen–Shannon divergences of the QCD pass spectrum against the fail and inclusive spectra.
+
+`finetune.qcd_shape_weight` optionally adds a QCD pass-shape closure term during optimisation
+and hard checkpoint selection. It compares each SR's lower sideband, mass window and upper
+sideband to the pooled QCD pass spectrum. Observed sample-weight covariance accounts for soft
+region overlap and correlations through the shared spectrum. The loss uses the covariance-weighted
+squared residual per independent contrast. The covariance is fixed when differentiating this term.
+The Asimov and spurious-signal terms, physical templates and Combine model use their usual inputs.
+The optional `finetune.qcd_support_weight` adds a training and validation penalty for QCD
+effective counts below `min_region_events` in each of the three mass bands per SR.
+It uses the squared observed sampling weights and records the counts for every region and band.
+Set `numerical_profile.qcd_ranges` to `combine` to use the finite QCD parameter domains of
+the fitted-QCD datacard for JAX optimisation. The fail-bin scales, SR normalisations and
+transfer covariance eigenmodes then have the card's declared bounds. The optimiser checks
+first-order boundary conditions and positive curvature on the free coordinates.
 
 ```bash
 PYTHONPATH=src python -m vvv_diffopt prepare <study-config> boosted3 --purpose train
@@ -647,6 +726,21 @@ scripts/                       production, training, SR/QCD tools, sync_*.py leg
 data/, metadata/               samples, file lists, corrections, derived sample metadata
 tests/                         pytest unit tests
 src/vvv_diffopt/               differentiable-optimisation study (JAX likelihood, network, study production)
+src/vvv_diffopt/cvm.py         smooth multi-variable Cramer-von Mises mass decorrelation
+src/vvv_diffopt/joint_stats.py simultaneous multi-channel profile likelihood with correlated nuisances
+src/vvv_diffopt/sr_init.py     multi-start two-sided SR initialization and hard-cut coordinate polish
+src/vvv_diffopt/gbdt_track.py  fold-aligned CvM-decorrelated GBDT reference trainer
+src/vvv_diffopt/v2_train.py    dual-track training, quantile score calibration, and joint SR optimization
 configs/diffopt/               study production config
 tests_diffopt/                 study checks (plain scripts, JAX environment)
 ```
+
+### Differentiable optimisation v2 overhaul (`src/vvv_diffopt/`)
+
+The v2 extensions in `src/vvv_diffopt/` add:
+
+- **Frozen class-balanced preprocessing and missingness masking** (`Preprocessor.fit_balanced` in `model.py`): masks `< -990` and configured/slot fill values (`-99`), emits missingness indicators strictly for partial missing columns, standardizes valid entries with class-balanced sample weights, and freezes scale statistics under gradient updates.
+- **Regularized residual architecture and pure-JAX GBDT scorer** (`Network`, `TabularResMLP`, `XGBTreeEnsemble`, `BlendedClassifier` in `model.py`): LayerNorm residual blocks with dropout and cosine AdamW scheduling alongside standard SiLU MLPs, plus an XLA-compiled JSON tree evaluator for fold-aligned GBDT benchmarks.
+- **Explicit multi-variable mass decorrelation** (`cvm.py`): `float64`-accumulated variance-normalized binned efficiency flatness over `ScoutingFatPFJetRecluster_{msoftdrop_1,sphere_mass,mass_fraction_1}` on QCD with automatic initial `ce / cvm` scale calibration (`calibrate_cvm_scale`).
+- **Out-of-fold score calibration and two-sided interval boxes** (`ScoreCalibrator`, `IntervalBoxNetwork` in `model.py`, `sr_init.py`): monotonic quantile calibration across rotations and exclusive two-sided `[lo, hi)` intervals over calibrated 6-class + signal log-odds scores (`gate_mode="product"` default, `"smooth_min"` optional).
+- **Correlated 3-channel end-to-end differentiable profile likelihood** (`joint_stats.py`, `v2_train.py`): unifies shared global nuisance parameters across hadronic categories under `-Z_joint + sum lambda_spur * Z_spur^2` (plus optional auxiliary MC supervised CE+CvM regularization in `finetune_joint_end_to_end`).

@@ -9,9 +9,11 @@ subsampling prescale, the process and class indices, the sample index, the fold
 
 Subsampling (training arrays only): a sample whose category holds more than max_events_per_sample
 events keeps 1 in P of them, chosen by a hash of the event number (the same events in the nominal
-and in every jet variation), with the weights x P. The evaluation arrays keep every event.
+and in every jet variation), with the weights x P. The per-sample prescales in meta.json also let
+training recover the corresponding full-sample MC second moments P x weight^2. Evaluation keeps every event.
 """
 
+import gc
 import hashlib
 import json
 import math
@@ -101,6 +103,34 @@ class StudyConfig:
                 if s not in self["exclude_samples"]:
                     out[s] = cls_name
         return out
+
+    def classifier_groups(self):
+        """Refine background labels for the NN while keeping the original template grouping."""
+        groups = self.training["class_groups"]
+        splits = self.get("classifier_subclasses", {})
+        invalid = set(splits) - (set(groups) - set(self["signal_classes"]))
+        if invalid:
+            raise ValueError(f"Cannot split classifier labels: {', '.join(sorted(invalid))}")
+        result = {}
+        used_names = set(groups)
+        for name, samples in groups.items():
+            if name not in splits:
+                result[name] = samples
+                continue
+            subclasses = splits[name]
+            members = [sample for subset in subclasses.values() for sample in subset]
+            if len(subclasses) < 2 or not all(subclasses.values()) or sorted(members) != sorted(samples):
+                raise ValueError(f"Classifier subclasses must partition all samples of {name}")
+            if used_names.intersection(subclasses):
+                raise ValueError(f"Classifier subclass names must be distinct: {name}")
+            result.update(subclasses)
+            used_names.update(subclasses)
+        return result
+
+    def classifier_sample_indices(self, archive_samples, groups):
+        """Map each archived sample index to its configured supervised output index."""
+        by_sample = {sample: index for index, members in enumerate(groups.values()) for sample in members}
+        return np.asarray([by_sample[sample] for sample in archive_samples], dtype=np.int32)
 
 
 def threshold_mask(columns, thresholds):
@@ -345,8 +375,202 @@ def prepare(cfg, category, purpose, log=print):
     return out_dir
 
 
-def load(cfg, category, purpose):
+def load(cfg, category, purpose, *, configurations=None, fields=None):
+    """Load requested fields. Training statistics also use w2, derived from the recorded hash prescales."""
     d = cfg.output_dir / "arrays" / purpose / category
     meta = json.loads((d / "meta.json").read_text())
-    arrays = {conf: dict(np.load(d / f"{conf}.npz")) for conf in meta["configurations"]}
+    configurations = meta["configurations"] if configurations is None else configurations
+    is_train = purpose.startswith("train")
+    arrays = {}
+    for conf in configurations:
+        with np.load(d / f"{conf}.npz", allow_pickle=False) as archive:
+            event_prescales = conf in meta.get("event_prescale_configurations", ())
+            if event_prescales != ("prescale" in archive.files):
+                raise ValueError(f"{d}/{conf}.npz: event prescale column differs from the metadata")
+            columns = archive.files if fields is None else fields
+            values = {column: archive[column] for column in columns if column != "w2"}
+            if (is_train and fields is None) or (fields is not None and "w2" in fields):
+                weight = values["w"] if "w" in values else archive["w"]
+                w2 = np.square(weight, dtype=np.float64)
+                if is_train and event_prescales:
+                    factors = values["prescale"] if "prescale" in values else archive["prescale"]
+                    if factors.shape != weight.shape or factors.dtype.kind not in "iu" or np.any(factors < 1):
+                        raise ValueError(f"{d}/{conf}.npz: invalid event prescales")
+                    w2 /= factors
+                elif is_train:
+                    sample = values["sample"] if "sample" in values else archive["sample"]
+                    names = meta["samples"]
+                    factors = np.empty(len(names), dtype=np.float64)
+                    summary = meta.get("summary", {}).get(conf, {})
+                    for index in np.unique(sample):
+                        if index < 0 or index >= len(names):
+                            raise ValueError(f"{d}/{conf}.npz: invalid sample index {index}")
+                        name = names[index]
+                        factor = summary.get(name, {}).get("prescale")
+                        if type(factor) is not int or factor < 1:
+                            raise ValueError(f"{d}/meta.json: missing or invalid prescale for {conf}/{name}")
+                        factors[index] = factor
+                    w2 /= factors[sample]
+                values["w2"] = w2
+            arrays[conf] = values
     return meta, arrays
+
+
+def iter_category_with_extras(cfg, category, configuration, sample, prescale, with_ratios, *,
+                              extra_cols=(), target_folds=None, files=None, batch_size=None):
+    """Yield events with optional extra columns (e.g. decorrelation masses) and optional fold filter."""
+    tcfg = cfg.training["categories"][category]
+    features = tcfg["features"]
+    mass_branch = cfg["mass"]["branch"]
+    thresholds = {k: v for k, v in tcfg["thresholds"].items() if k != mass_branch}
+    edges = cfg.edges
+    directory = Path(cfg["skim_dir"]) / sample / category / configuration
+    files = _files(directory) if files is None else files
+    theory_layout = None
+    extra_cols = tuple(c for c in extra_cols if c)
+    for f in files:
+        pf = pq.ParquetFile(f)
+        names = pf.schema_arrow.names
+        cols = list(dict.fromkeys(["event", "weight", mass_branch] + features + list(extra_cols) + list(thresholds)))
+        ratio_cols = []
+        if with_ratios:
+            ratio_cols = ["weight_pileup_up", "weight_pileup_down"]
+            if cfg["theory"]:
+                theory = _theory_columns(names)
+                if theory is None and cfg.get("production_tasks") is not None:
+                    raise RuntimeError(f"{f}: a full production skim has no enabled theory columns")
+                layout = tuple(theory) if theory is not None else ()
+                if theory_layout is not None and layout != theory_layout:
+                    raise RuntimeError(f"{directory}: inconsistent theory columns across files")
+                theory_layout = layout
+                ratio_cols += theory if theory is not None else [None] * N_THEORY
+        missing = [c for c in cols + [c for c in ratio_cols if c] if c not in names]
+        if missing:
+            raise RuntimeError(f"{f}: missing columns {missing[:5]}{' ...' if len(missing) > 5 else ''}")
+        columns = cols + [c for c in ratio_cols if c]
+        batches = pf.iter_batches(batch_size=batch_size, columns=columns) if batch_size else (pf.read(columns=columns),)
+        for batch in batches:
+            values = {name: batch[name].to_numpy(zero_copy_only=False) for name in columns}
+            event = values["event"].astype(np.uint64)
+            fold = (event % np.uint64(cfg["kfold"])).astype(np.int8)
+            keep = np.ones(len(event), dtype=bool) if prescale == 1 else (splitmix64(event) % np.uint64(prescale)) == 0
+            if target_folds is not None:
+                keep &= np.isin(fold, target_folds)
+            if thresholds:
+                keep &= threshold_mask(values, thresholds)
+            mass = values[mass_branch].astype(np.float64)
+            mbin = np.searchsorted(edges, mass, side="right") - 1
+            keep &= (mbin >= 0) & (mbin < len(edges) - 1)
+            if not keep.any():
+                continue
+            out = {
+                "X": np.stack([values[c][keep].astype(np.float32) for c in features], axis=1),
+                "mbin": mbin[keep].astype(np.int16),
+                "w": (values["weight"][keep] * prescale).astype(np.float64),
+                "event": event[keep],
+                "fold": fold[keep],
+            }
+            if extra_cols:
+                out["extra"] = np.stack([values[c][keep].astype(np.float32) for c in extra_cols], axis=1)
+            if with_ratios:
+                r = [values[c][keep] if c else np.ones(int(keep.sum()), np.float64) for c in ratio_cols]
+                out["ratios"] = np.stack(r, axis=1).astype(np.float32)
+                out["has_theory"] = np.full(int(keep.sum()), bool(theory_layout), bool)
+            yield out, theory_layout
+
+
+def prepare_v2(cfg, category, sub_name, *, caps_by_class=None, caps_by_sample=None, extra_cols=(), target_folds=None,
+               with_jets=True, log=print):
+    """Materialize fold-filtered, class-budgeted arrays with extra decorrelation columns under output_dir."""
+    samples = cfg.samples()
+    sample_names = sorted(samples)
+    sample_index = {s: i for i, s in enumerate(sample_names)}
+    class_names = list(cfg.training["class_groups"])
+    proc_of_class = cfg["process_of_class"]
+    configurations = ["nominal"] + (list(cfg["jet_variations"]) if with_jets else [])
+    configurations_by_sample = sample_configurations(cfg, samples)
+    inputs, nominal_rows = (None, None)
+    if cfg.get("production_tasks") is not None:
+        inputs, nominal_rows = production_files(cfg, category, samples, configurations_by_sample)
+    out_dir = cfg.output_dir / "arrays" / sub_name / category
+    out_dir.mkdir(parents=True)
+
+    pres = {}
+    default_cap = int(cfg.get("max_events_per_sample", 500000))
+    for s in sample_names:
+        cls_name = samples[s]
+        if caps_by_sample and s in caps_by_sample:
+            cap = int(caps_by_sample[s])
+        elif caps_by_class and cls_name in caps_by_class:
+            cap = int(caps_by_class[cls_name])
+        else:
+            cap = default_cap
+        if cap <= 0:
+            pres[s] = 1
+        else:
+            n = nominal_rows[s] if nominal_rows is not None else sum(
+                pq.ParquetFile(f).metadata.num_rows for f in _files(Path(cfg["skim_dir"]) / s / category / "nominal")
+            )
+            pres[s] = max(1, math.ceil(n / cap))
+
+    summary = {}
+    for conf in configurations:
+        parts = []
+        for s in sample_names:
+            proc = proc_of_class[samples[s]]
+            if conf not in configurations_by_sample[s]:
+                continue
+            files = inputs[s, conf] if inputs is not None else None
+            acc = {}
+            for chunk, _ in iter_category_with_extras(
+                cfg, category, conf, s, pres[s], (conf == "nominal" and proc != "qcd"),
+                extra_cols=extra_cols, target_folds=target_folds, files=files, batch_size=200000,
+            ):
+                for key, val in chunk.items():
+                    acc.setdefault(key, []).append(val)
+            if not acc:
+                summary.setdefault(conf, {})[s] = {"events": 0, "prescale": pres[s], "sumw": 0.0}
+                continue
+            d = {key: np.concatenate(acc.pop(key)) for key in list(acc)}
+            n = len(d["w"])
+            d["proc"] = np.full(n, PROCESS_INDEX[proc], np.int8)
+            d["cls"] = np.full(n, class_names.index(samples[s]), np.int8)
+            d["sample"] = np.full(n, sample_index[s], np.int16)
+            if conf == "nominal" and "ratios" not in d:
+                d["ratios"] = np.ones((n, 2 + (N_THEORY if cfg["theory"] else 0)), np.float32)
+                d["has_theory"] = np.zeros(n, bool)
+            parts.append(d)
+            summary.setdefault(conf, {})[s] = {"events": n, "prescale": pres[s], "sumw": float(d["w"].sum())}
+        if not parts:
+            raise RuntimeError(f"{category}/{conf}: no input events matched")
+        keys = list(parts[0])
+        arrays = {k: np.concatenate([p.pop(k) for p in parts]) for k in keys}
+        parts.clear()
+        n_ev = len(arrays["w"])
+        np.savez(out_dir / f"{conf}.npz", **arrays)
+        del arrays
+        gc.collect()
+        log(f"  [{sub_name}] {category}/{conf}: {n_ev:,} events from {len(summary[conf])} active sources")
+
+    meta = {
+        "category": category,
+        "purpose": sub_name,
+        "samples": sample_names,
+        "sample_class": samples,
+        "class_names": class_names,
+        "process_of_class": proc_of_class,
+        "features": cfg.training["categories"][category]["features"],
+        "extra_cols": list(extra_cols),
+        "target_folds": list(target_folds) if target_folds is not None else None,
+        "clip_ranges": cfg.training["categories"][category]["clip_ranges"],
+        "log_transform": cfg.training["categories"][category]["log_transform"],
+        "edges": cfg.edges.tolist(),
+        "configurations": configurations,
+        "theory": bool(cfg["theory"]),
+        "ratio_columns": ["pileup_up", "pileup_down"]
+        + ([f"{p}_{m}" for p, n in THEORY_SETS for m in range(n)] if cfg["theory"] else []),
+        "summary": summary,
+        "config": str(cfg.path),
+    }
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+    return out_dir

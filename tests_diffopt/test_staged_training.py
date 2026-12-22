@@ -32,8 +32,12 @@ def test_staged_training(directory, xsec):
                         CATEGORY, *arguments], check=True)
     output = Path(cfg["output_dir"])
     fit = json.loads((output / "evaluation" / "fold0" / CATEGORY / "jax_fit.json").read_text())
-    train = json.loads((output / "models" / CATEGORY / "fold0" / "train_info.json").read_text())
+    checkpoint = output / "models" / CATEGORY / "fold0"
+    train = json.loads((checkpoint / "train_info.json").read_text())
+    assert json.loads((checkpoint / "model.json").read_text())["compute_dtype"] == "float32"
     assert fit["fit_ok"] and np.isfinite(fit["Z"])
+    assert all(np.isfinite(fit[k]) and fit[k] >= 0 for k in (
+        "background_saturated_deviance", "qcd_js_pass_fail", "qcd_js_pass_inclusive"))
     assert train["finetune"]["best"]["val_fit_ok"]
     print("Completed the synthetic preparation, pre-training, fine-tuning and held-out run")
 

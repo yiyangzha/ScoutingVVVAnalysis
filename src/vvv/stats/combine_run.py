@@ -54,7 +54,7 @@ def cms_shell(cmssw_src, command, cwd, log_path=None, append=False):
               f"cd {shell_quote(str(cwd))} && {command}")
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME") if k in os.environ}
     env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
-    for k in ("OMP_NUM_THREADS",):
+    for k in ("OMP_NUM_THREADS", "TMPDIR", "XDG_CACHE_HOME"):
         if k in os.environ:
             env[k] = os.environ[k]
     out = open(log_path, "a" if append else "w") if log_path else None

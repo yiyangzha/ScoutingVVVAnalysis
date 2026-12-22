@@ -12,15 +12,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from vvv_diffopt import data, objective, train
-from vvv_diffopt.model import load_network
+from vvv_diffopt.model import load_network, network_layout_path
 
 
 @eqx.filter_jit
 def _predict(network, features, smooth):
-    logits = network.region_logits(features)
-    region = jnp.argmax(logits, axis=1)
-    loose = objective.loose_weights_from_logits(logits, None, True, smooth) if smooth else None
-    return region, loose
+    weights, loose = objective.region_partition(network, features, None, True, smooth)
+    return jnp.argmax(weights, axis=1), loose
 
 
 def assign_regions(networks, features, folds, batch_size, n_sr, smooth):
@@ -45,7 +43,7 @@ def accumulate(sums, sumw2, flat_bin, weight):
     sumw2 += np.bincount(flat_bin, weights=weight ** 2, minlength=sums.size).reshape(sums.shape)
 
 
-def likelihood(cfg, metadata, arrays):
+def likelihood(cfg, metadata, arrays, *, data_qcd=None):
     """Calculate the JAX comparison on the same hard regions as the Combine input."""
     meta = dict(metadata, theory=cfg["theory"])
     sample_process = np.asarray([data.PROCESS_INDEX[meta["process_of_class"][meta["sample_class"][sample]]]
@@ -72,30 +70,44 @@ def likelihood(cfg, metadata, arrays):
     }
     if layout.smooth_vv:
         statistics.update(TL=arrays["loose_sums"], S2L=arrays["loose_sumw2"])
-    loss, result = jax.jit(lambda st: objective.objective(st, layout, setup))(statistics)
+    if data_qcd is not None:
+        statistics.update(
+            data_T=np.asarray(data_qcd[0], dtype=np.float64),
+            data_S2=np.asarray(data_qcd[1], dtype=np.float64),
+        )
+    profile_inputs = jax.device_put(statistics, jax.devices("cpu")[0])
+    loss, result = jax.jit(lambda st: objective.objective(st, layout, setup, paired=True))(profile_inputs)
     if not (bool(result["fit_ok"]) and np.isfinite(float(loss))):
         raise RuntimeError(f"{metadata['category']}: JAX fit on the hard regions did not converge")
     return {"loss": float(loss), **{k: np.asarray(v).tolist() for k, v in result.items()}}
 
 
-def run(cfg, category, fold=None, batch_size=65536, log=print):
+def run(cfg, category, fold=None, batch_size=65536, log=print, *, model_fold=None, exposure=1.0):
     if batch_size < 1:
         raise ValueError("Evaluation batch size must be positive")
+    if float(exposure) <= 0:
+        raise ValueError("Evaluation exposure multiplier must be positive")
     folds = list(range(cfg["kfold"])) if fold is None else [fold]
+    if model_fold is not None and len(folds) != 1:
+        raise ValueError("Explicit model_fold override requires evaluating a single fold")
     train_cfg = cfg.training
+    classifier_names = list(cfg.classifier_groups())
     features = train_cfg["categories"][category]["features"]
     n_sr = cfg["categories"][category]["n_sr"]
     networks = {}
     model_hashes = {}
+    layout_hashes = {}
     for index in folds:
-        checkpoint = cfg.output_dir / "models" / category / f"fold{index}" / "finetuned.eqx"
+        ckpt_fold = index if model_fold is None else int(model_fold)
+        checkpoint = cfg.output_dir / "models" / category / f"fold{ckpt_fold}" / "finetuned.eqx"
         network, layout = load_network(checkpoint)
-        expected = {"category": category, "fold": index, "features": features, "n_regions": n_sr + 1,
-                    "class_names": list(train_cfg["class_groups"]), "signal_classes": cfg["signal_classes"]}
+        expected = {"category": category, "fold": ckpt_fold, "features": features, "n_regions": n_sr + 1,
+                    "class_names": classifier_names, "signal_classes": cfg["signal_classes"]}
         if any(layout.get(key) != value for key, value in expected.items()):
             raise RuntimeError(f"{checkpoint}: model layout disagrees with the evaluation configuration")
         networks[index] = network
         model_hashes[index] = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+        layout_hashes[index] = hashlib.sha256(network_layout_path(checkpoint).read_bytes()).hexdigest()
 
     samples = cfg.samples()
     sample_names = sorted(samples)
@@ -173,6 +185,15 @@ def run(cfg, category, fold=None, batch_size=65536, log=print):
                     writer.close()
             log(f"{category}/{sample}/{conf}: {counts[sample_index, conf_index].sum()} evaluated events")
 
+    if float(exposure) != 1.0:
+        exp_f = float(exposure)
+        sums *= exp_f
+        sumw2 *= exp_f
+        ratios *= exp_f
+        ratios2 *= exp_f
+        loose_sums *= exp_f
+        loose_sumw2 *= exp_f
+
     templates = {"sums": sums, "sumw2": sumw2, "counts": counts, "ratios": ratios, "ratios2": ratios2,
                  "loose_sums": loose_sums, "loose_sumw2": loose_sumw2, "loose_counts": loose_counts}
     np.savez(directory / "templates.npz", **templates)
@@ -180,7 +201,8 @@ def run(cfg, category, fold=None, batch_size=65536, log=print):
                 "process_of_class": process_order, "class_names": list(train_cfg["class_groups"]),
                 "configurations": configurations, "ratio_order": ratio_order, "theory_columns": theory,
                 "edges": cfg.edges.tolist(), "sr_ids": list(range(1, n_sr + 1)), "config": str(cfg.path),
-                "lumi_fb": cfg["lumi_fb"], "model_sha256": model_hashes}
+                "lumi_fb": cfg["lumi_fb"], "exposure": float(exposure),
+                "model_sha256": model_hashes, "model_layout_sha256": layout_hashes}
     with (directory / "templates.json").open("x") as output:
         json.dump(metadata, output, indent=1)
     fit = likelihood(cfg, metadata, templates)
